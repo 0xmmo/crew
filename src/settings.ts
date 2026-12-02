@@ -18,9 +18,12 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import {
   OPENCODE_PLUGIN_MARKER,
+  detectOpencodeApi,
+  opencodePluginApi,
   opencodePluginPath,
   opencodePluginSource,
   opencodePluginVersion,
+  type OpencodeApi,
 } from "./opencode";
 import { crewVersion } from "./home";
 
@@ -94,8 +97,8 @@ function readSettings(path: string): Record<string, any> {
 }
 
 /** The generated OpenCode plugin, with crew's runtime paths baked in. */
-function renderedOpencodePlugin(): string {
-  return opencodePluginSource(process.execPath, join(__dirname, "crew.js"));
+function renderedOpencodePlugin(api: OpencodeApi): string {
+  return opencodePluginSource(process.execPath, join(__dirname, "crew.js"), api);
 }
 
 /** True if the plugin file at path is one crew generated (safe to replace). */
@@ -130,14 +133,18 @@ export function hookState(agent: Agent = "claude"): HookState {
     if (!existsSync(path)) return "missing";
     if (!ownsOpencodePlugin(path)) return "foreign";
     // Baked paths may legitimately differ from this build's (the plugin falls
-    // back to PATH when they die); only an older template counts as stale.
+    // back to PATH when they die); only an older template or a render for the
+    // other OpenCode major counts as stale.
+    let source: string;
     try {
-      return opencodePluginVersion(readFileSync(path, "utf8")) === crewVersion()
-        ? "installed"
-        : "stale";
+      source = readFileSync(path, "utf8");
     } catch {
       return "unreadable";
     }
+    if (opencodePluginVersion(source) !== crewVersion()) return "stale";
+    const detected = detectOpencodeApi();
+    if (detected !== null && opencodePluginApi(source) !== detected) return "stale";
+    return "installed";
   }
   let hooks: any;
   try {
@@ -172,13 +179,16 @@ export type InstallResult = "installed" | "already-installed";
 export function installHook(agent: Agent = "claude"): InstallResult {
   if (agent === "opencode") {
     const path = opencodePluginPath();
-    const source = renderedOpencodePlugin();
-    if (existsSync(path)) {
-      if (!ownsOpencodePlugin(path)) {
-        throw new Error(`${path} exists and isn't crew's — refusing to overwrite`);
-      }
-      if (readFileSync(path, "utf8") === source) return "already-installed";
+    const existing = existsSync(path) ? readFileSync(path, "utf8") : null;
+    if (existing !== null && !ownsOpencodePlugin(path)) {
+      throw new Error(`${path} exists and isn't crew's — refusing to overwrite`);
     }
+    // Prefer the runtime's own answer. When it can't be asked (OpenCode not on
+    // PATH), keep the major the current render targets, and only guess 1.x when
+    // there is nothing to preserve.
+    const api = detectOpencodeApi() ?? (existing ? opencodePluginApi(existing) : 1);
+    const source = renderedOpencodePlugin(api);
+    if (existing === source) return "already-installed";
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, source);
     return "installed";

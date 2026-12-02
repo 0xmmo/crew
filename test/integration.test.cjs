@@ -129,6 +129,7 @@ function homes() {
 
     XDG_CONFIG_HOME: join(root, "xdg-config"), // OpenCode plugin location
     XDG_DATA_HOME: join(root, "xdg-data"), // OpenCode sqlite location
+    CREW_OPENCODE_API: "1", // pin the plugin major; detection has its own test
   };
   // The OpenCode plugin's own env identification must not leak between tests.
   delete env.CREW_AGENT;
@@ -691,6 +692,50 @@ test("doctor flags a stale OpenCode plugin, a foreign one, and unreadable settin
   assert.equal(claude.status, "fail");
   assert.match(claude.detail, /isn't valid JSON/);
   assert.equal(readFileSync(settings, "utf8"), "{ not json");
+});
+
+test("install-hook renders the OpenCode major the installed server loads", () => {
+  const h = homes();
+  const bin = join(h.root, "bin");
+  mkdirSync(bin, { recursive: true });
+  const fake = join(bin, "opencode");
+  writeFileSync(fake, "#!/bin/sh\necho 'opencode v2.4.1'\n", { mode: 0o755 });
+  const env = { ...h.env, CREW_OPENCODE_BIN: fake };
+  delete env.CREW_OPENCODE_API; // let detection answer
+
+  assert.equal(run(["install-hook"], env).status, 0);
+  const plugin = join(env.XDG_CONFIG_HOME, "opencode", "plugins", "crew.js");
+  const source = readFileSync(plugin, "utf8");
+  assert.match(source, /for OpenCode 2\.x/);
+  assert.match(source, /^export default \{/m);
+  assert.equal(source.includes("export const CrewPlugin"), false);
+  let oc = JSON.parse(run(["doctor", "--json"], env).stdout).checks.find(
+    (c) => c.id === "hook:opencode",
+  );
+  assert.equal(oc.status, "ok");
+
+  // Same crew build, other runtime major: doctor calls the render stale and
+  // --fix rewrites it, rather than leaving a plugin the server can't load.
+  const v1 = { ...env, CREW_OPENCODE_API: "1" };
+  oc = JSON.parse(run(["doctor", "--json"], v1).stdout).checks.find(
+    (c) => c.id === "hook:opencode",
+  );
+  assert.equal(oc.status, "warn");
+  assert.match(oc.detail, /another OpenCode major/);
+  assert.equal(run(["doctor", "--fix"], v1).status, 0);
+  assert.match(readFileSync(plugin, "utf8"), /for OpenCode 1\.x/);
+  assert.equal(run(["doctor", "--json"], v1).status, 0);
+});
+
+test("install-hook keeps the rendered major when OpenCode cannot be asked", () => {
+  const h = homes();
+  const plugin = join(h.env.XDG_CONFIG_HOME, "opencode", "plugins", "crew.js");
+  assert.equal(run(["install-hook"], { ...h.env, CREW_OPENCODE_API: "2" }).status, 0);
+  const rendered = readFileSync(plugin, "utf8");
+  const blind = { ...h.env, CREW_OPENCODE_BIN: join(h.root, "no-such-opencode") };
+  delete blind.CREW_OPENCODE_API;
+  assert.equal(run(["install-hook"], blind).status, 0);
+  assert.equal(readFileSync(plugin, "utf8"), rendered);
 });
 
 test("doctor refuses a mailbox it doesn't own and counts stale registry entries", async (t) => {
